@@ -96,13 +96,13 @@ restarts every window, stops a host or hides a project behind the screen.
 | --- | --- |
 | `list` | The projects with state, port and command, in the order the rail draws them; `{ measure: false }` skips the other hosts. |
 | `shown` | Stamps this project in the order file. The rail calls it once per page load. |
-| `measure` | `{ name }`: that project measured now, with the time of the answer. |
+| `measure` | `{ home }` or `{ name }`: that project measured now, with the time of the answer. |
 | `state` | This host only: working conversations, open questions, its build and generation. |
 | `seen` | The line of the last night was read, so the rail stops drawing it. |
-| `start` | `{ name }`: brings that host up and returns when it answers. |
-| `stop` **user only** | `{ name, confirm? }`: takes that host down; asks first when this extension did not start it. |
+| `start` | `{ home }` or `{ name }`: brings that host up and returns when it answers. |
+| `stop` **user only** | `{ home, confirm? }` or `{ name, confirm? }`: takes that host down; asks first when not started here. |
 | `create` **user only** | `{ path }`: brings up the host of a new folder and returns the new project. |
-| `forget` **user only** | `{ name }`: hides that project from the rail by adding its home to `projects.hidden`. Refused for this window and for a host that is up. |
+| `forget` **user only** | `{ home }` or `{ name }`: hides that project in `projects.hidden`. Refused for this window and a live host. |
 | `splash` **user only** | `{ enabled }`: turns the splash animation on or off. |
 | `update` **user only** | Updates the clone once and restarts the hosts the clone moved past, one at a time. Returns the pull and one result per host. |
 

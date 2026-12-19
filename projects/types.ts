@@ -21,7 +21,7 @@ export interface Project {
   /** The full path, which goes in the tile's panel. */
   root: string
   /**
-   * The home this row — and every action that speaks its name — addresses. Two homes can be the same
+   * The home this row — and every action targeting it — addresses. Two homes can be the same
    * project (an instance with its own `ULTIMATE_HOME`): the rail keeps one tile per project, and the
    * panel says which home it is.
    */

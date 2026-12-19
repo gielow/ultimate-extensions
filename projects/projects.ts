@@ -354,6 +354,8 @@ export interface Groups<T> {
  */
 export interface Stacked {
   name: string
+  home?: string
+  root?: string
   current: boolean
   shownAt?: number
   openedAt?: number
@@ -372,8 +374,8 @@ function recency(project: Stacked): number | undefined {
 /**
  * The stack, inside a group: the most recent rail on top, the older ones below, and this window's project
  * fixed at the top whatever its stamp says — the project you came from is the second tile, which is the
- * whole point of the order. Two projects with no stamp at all are decided by name, so an order that owes
- * nothing to the machine is still the same on every open.
+ * whole point of the order. Two projects with no stamp at all are decided by name, then by home/root, so
+ * an order that owes nothing to the machine is still the same on every open.
  */
 function stack(a: Stacked, b: Stacked): number {
   if (a.current !== b.current) return Number(b.current) - Number(a.current)
@@ -384,7 +386,9 @@ function stack(a: Stacked, b: Stacked): number {
     if (right === undefined) return -1
     return right - left
   }
-  return a.name.localeCompare(b.name)
+  const byName = a.name.localeCompare(b.name)
+  if (byName !== 0) return byName
+  return (a.home ?? a.root ?? '').localeCompare(b.home ?? b.root ?? '')
 }
 
 /**
@@ -475,7 +479,7 @@ export function startProgram(ultimateRoot: string): string {
  * with its own `ULTIMATE_HOME` — is the same project: two tiles with the same `root`, and every action
  * addressing whichever home came first. The row kept is this window's; among the others, the first.
  * Order is preserved, with the kept row where the project first appeared: the list and the actions that
- * look a project up by name must agree on which home they mean.
+ * resolve a project must agree on which home they mean.
  */
 export function uniqueByRoot<T extends { root?: string; current: boolean }>(
   projects: readonly T[],
@@ -577,6 +581,201 @@ export function questionCount(openQuestions: number | null | undefined): string 
 }
 
 /**
+ * The stable key of a project row: its `home` (unique per project on this machine, unlike a folder name,
+ * which repeats across worktrees and monorepo packages), falling back to `root` and then `name`.
+ */
+export function projectKey(project: { home?: string; root?: string; name: string }): string {
+  return project.home || project.root || project.name
+}
+
+/**
+ * What an action addresses: a project's `home` (unique on this machine, what the rail sends) or its
+ * `name` (for callers that know a unique name). When both are passed, `home` wins.
+ */
+export type ProjectTarget = { home?: string; name?: string }
+
+/** Extracts `{ home?, name? }` from an action's arguments, refusing an empty or non-object call. */
+export function targetArgument(args: unknown): ProjectTarget {
+  if (!args || typeof args !== 'object' || Array.isArray(args))
+    throw new Error('home or name must be a project identifier')
+  const rawHome = (args as { home?: unknown }).home
+  const rawName = (args as { name?: unknown }).name
+  const home = typeof rawHome === 'string' && rawHome.trim() ? rawHome.trim() : undefined
+  const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : undefined
+  if (!home && !name) throw new Error('home or name must be a project identifier')
+  return { ...(home ? { home } : {}), ...(name ? { name } : {}) }
+}
+
+/**
+ * The target argument the UI sends for a project row: `{ home }` when the row carries a home, and
+ * `{ name }` otherwise.
+ */
+export function projectTarget(project: { home?: string; name: string }): ProjectTarget {
+  return project.home ? { home: project.home } : { name: project.name }
+}
+
+/**
+ * Resolves one project from the machine's list: by `home` (normalised with `homeKey`, so `~` and a
+ * trailing slash match the same home), or by `name` when only one project carries it. Two projects
+ * with the same name refuse a name-only lookup and name their homes instead of acting on the wrong one.
+ */
+export function resolveProject<T extends { name: string; home: string; root?: string }>(
+  projects: readonly T[],
+  target: ProjectTarget,
+  userHome: string,
+): T {
+  if (target.home) {
+    const key = homeKey(target.home, userHome)
+    const match = projects.find((project) => homeKey(project.home, userHome) === key)
+    if (!match) throw new Error(`Unknown project home ${JSON.stringify(target.home)}`)
+    return match
+  }
+  const matches = projects.filter((project) => project.name === target.name)
+  if (matches.length === 0) throw new Error(`Unknown project ${JSON.stringify(target.name)}`)
+  if (matches.length > 1) {
+    const homes = matches.map((project) => homeLabel(project.home)).join(', ')
+    throw new Error(
+      `Multiple projects are called ${JSON.stringify(target.name)} (${homes}) — pass home instead`,
+    )
+  }
+  return matches[0]
+}
+
+/**
+ * How a project is labelled on screen when its folder name repeats: unique names keep `name` untouched;
+ * colliding names gain a `qualifier` from the nearest ancestor directory where their paths diverge, so
+ * the tile's initials, sibling tone shade and panel title tell them apart.
+ */
+export interface ProjectLabel {
+  /** `name` when unique, or `name (qualifier)` when another project shares `name`. */
+  display: string
+  /** The distinguishing ancestor segment (or home suffix), present only when `name` collides. */
+  qualifier?: string
+  /** What `initials()` reads: `qualifier` when `name` collides, `name` otherwise. */
+  initialsSource: string
+  /** What `colourOf()` reads: `name-qualifier` when `name` collides (same stem, neighbouring shades). */
+  toneSource: string
+}
+
+/** Ancestor directory segments of `root`, from immediate parent upwards. */
+function ancestorSegments(root: string | undefined): string[] {
+  if (!root) return []
+  const cleaned = root.replace(/\/+$/, '')
+  const slash = cleaned.lastIndexOf('/')
+  if (slash <= 0) return []
+  return cleaned.slice(0, slash).split('/').filter(Boolean).reverse()
+}
+
+/** Short suffix from a project home (`app-1a2b3c4d` → `1a2b3c4d`), used when paths cannot disambiguate. */
+function homeSuffix(home: string | undefined): string {
+  if (!home) return ''
+  const base = basename(home)
+  const hash = /-([0-9a-f]{6,})$/i.exec(base)
+  return hash ? hash[1] : base
+}
+
+/**
+ * Picks the nearest distinguishing ancestor segment for each project in a group that shares `name`.
+ * Walks upwards from the immediate parent, splitting colliding subgroups until every project is unique.
+ */
+function qualifyGroup<T extends { name: string; root?: string; home?: string }>(
+  group: readonly T[],
+): Map<string, string> {
+  const result = new Map<string, string>()
+  const ancestors = new Map<string, string[]>()
+  for (const item of group) ancestors.set(projectKey(item), ancestorSegments(item.root))
+
+  const split = (items: readonly T[], depth: number) => {
+    const maxDepth = Math.max(...items.map((item) => ancestors.get(projectKey(item))?.length ?? 0))
+    if (depth >= maxDepth) {
+      for (const item of items) {
+        const key = projectKey(item)
+        result.set(key, homeSuffix(item.home) || key)
+      }
+      return
+    }
+    const buckets = new Map<string, T[]>()
+    for (const item of items) {
+      const seg = ancestors.get(projectKey(item))?.[depth] ?? ''
+      const list = buckets.get(seg)
+      if (list) list.push(item)
+      else buckets.set(seg, [item])
+    }
+    if (buckets.size === 1) {
+      split(items, depth + 1)
+      return
+    }
+    for (const [seg, bucket] of buckets) {
+      if (bucket.length === 1) {
+        const item = bucket[0]
+        const key = projectKey(item)
+        result.set(key, seg || homeSuffix(item.home) || '/')
+      } else {
+        split(bucket, depth + 1)
+      }
+    }
+  }
+
+  split(group, 0)
+
+  // Two branches at different depths can land on the same segment name: qualify those with their parent.
+  const byQualifier = new Map<string, T[]>()
+  for (const item of group) {
+    const q = result.get(projectKey(item)) ?? ''
+    const list = byQualifier.get(q)
+    if (list) list.push(item)
+    else byQualifier.set(q, [item])
+  }
+  for (const [q, dupes] of byQualifier) {
+    if (dupes.length <= 1) continue
+    for (const item of dupes) {
+      const key = projectKey(item)
+      const segs = ancestors.get(key) ?? []
+      const idx = segs.indexOf(q)
+      const parent = idx >= 0 ? segs[idx + 1] : undefined
+      result.set(key, parent ? `${parent}/${q}` : homeSuffix(item.home) || q)
+    }
+  }
+  return result
+}
+
+/**
+ * Computes the screen label, tile initials source and tone source for every row, keyed by `projectKey`.
+ * Projects with a unique `name` stay untouched; projects that share a `name` are disambiguated by their
+ * nearest differing ancestor folder.
+ */
+export function projectLabels<T extends { name: string; root?: string; home?: string }>(
+  projects: readonly T[],
+): Map<string, ProjectLabel> {
+  const byName = new Map<string, T[]>()
+  for (const project of projects) {
+    const group = byName.get(project.name)
+    if (group) group.push(project)
+    else byName.set(project.name, [project])
+  }
+  const labels = new Map<string, ProjectLabel>()
+  for (const [name, group] of byName) {
+    if (group.length === 1) {
+      const key = projectKey(group[0])
+      labels.set(key, { display: name, initialsSource: name, toneSource: name })
+      continue
+    }
+    const qualifiers = qualifyGroup(group)
+    for (const item of group) {
+      const key = projectKey(item)
+      const qualifier = qualifiers.get(key) ?? homeSuffix(item.home) ?? key
+      labels.set(key, {
+        display: `${name} (${qualifier})`,
+        qualifier,
+        initialsSource: qualifier,
+        toneSource: `${name}-${qualifier}`,
+      })
+    }
+  }
+  return labels
+}
+
+/**
  * The whole sentence of the tile, in the `title` and the `aria-label`: the state written out, the counts
  * of the reading **with the time they are from** (the indicator ages, but does not lie: it says when it
  * is from) and what the click does. `time` arrives already formatted — the calculation does not format
@@ -586,6 +785,7 @@ export function tileTitle(
   project: Project,
   measurement: Measurement | undefined,
   time: string | undefined,
+  label = project.name,
 ): string {
   const click = project.current
     ? 'this window'
@@ -593,25 +793,26 @@ export function tileTitle(
       ? 'open it in this tab'
       : 'stopped, click to start it'
   // Stopped has no reading at all: the sentence is the usual one, and the grey dot already says the rest.
-  if (project.running === undefined) return `${project.name} — ${click}`
+  if (project.running === undefined) return `${label} — ${click}`
   const counts = !measurement
     ? 'not measured yet'
     : hasMeasurement(measurement.working, measurement.openQuestions)
       ? `${workingCount(measurement.working)} · ${questionsTitle(measurement.openQuestions)}`
       : `counts unavailable${measurement.reason ? ` — ${measurement.reason}` : ''}`
   const when = measurement && time ? ` · measured at ${time}` : ''
-  return `${project.name} — running · ${counts}${when} — ${click}`
+  return `${label} — running · ${counts}${when} — ${click}`
 }
 
 /**
  * The whole reading of the column, the way each tile keeps it: one measurement per project **that is
- * up**, each with the time it was measured at. A stopped project gets no entry — there is nobody to ask.
+ * up**, keyed by `projectKey`, each with the time it was measured at. A stopped project gets no entry —
+ * there is nobody to ask.
  */
 export function readingWave(section: Section): Record<string, Measurement> {
   const measurements: Record<string, Measurement> = {}
   for (const project of section.projects) {
     if (project.working === undefined && project.openQuestions === undefined) continue
-    measurements[project.name] = {
+    measurements[projectKey(project)] = {
       working: measured(project.working) ?? null,
       openQuestions: measured(project.openQuestions) ?? null,
       ...(project.reason ? { reason: project.reason } : {}),
