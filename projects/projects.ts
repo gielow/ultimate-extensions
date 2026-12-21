@@ -1234,6 +1234,8 @@ export function updateTitle({
  */
 export interface Candidate {
   name: string
+  /** The disambiguated label when another project shares `name`, used only in summary lines. */
+  display?: string
   home: string
   /** This window's host: an action cannot restart the process answering it, so the window does. */
   self: boolean
@@ -1250,6 +1252,8 @@ export interface Candidate {
 /** One host the click acts on, and whether the anti-loop window lets it. */
 export interface Planned {
   name: string
+  /** The disambiguated label when another project shares `name`, carried onto `RestartOutcome`. */
+  display?: string
   home: string
   self: boolean
   origin?: string
@@ -1280,6 +1284,7 @@ export function restartPlan(
       const held = heldSince(attempts, key, now)
       return {
         name: host.name,
+        ...(host.display ? { display: host.display } : {}),
         home: host.home,
         self: host.self,
         ...(host.origin ? { origin: host.origin } : {}),
@@ -1331,13 +1336,14 @@ function lastLine(output: string | undefined): string | undefined {
  * Nothing here decides a colour: the caller has the outcome for that.
  */
 export function outcomeLine(outcome: RestartOutcome): string {
+  const label = outcome.display ?? outcome.name
   if (outcome.result === 'restarted')
     return outcome.seconds === undefined
-      ? `${outcome.name} — restarted`
-      : `${outcome.name} — restarted in ${outcome.seconds}s`
-  if (outcome.result === 'held') return `${outcome.name} — held, ${outcome.reason ?? 'tried recently'}`
-  if (outcome.result === 'self') return `${outcome.name} — this window restarts itself`
-  return `${outcome.name} — ${outcome.reason ?? 'did not come back'}`
+      ? `${label} — restarted`
+      : `${label} — restarted in ${outcome.seconds}s`
+  if (outcome.result === 'held') return `${label} — held, ${outcome.reason ?? 'tried recently'}`
+  if (outcome.result === 'self') return `${label} — this window restarts itself`
+  return `${label} — ${outcome.reason ?? 'did not come back'}`
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -1595,7 +1601,10 @@ export function nightReport(input: NightlyInput, at: string): NightlyResult {
     parts.push(
       `restarted ${restarted.length} ${restarted.length === 1 ? 'project' : 'projects'}${seconds ? ` in ${seconds}s` : ''}`,
     )
-  if (failed.length) parts.push(`${failed.length} failed (${failed.map((outcome) => outcome.name).join(', ')})`)
+  if (failed.length)
+    parts.push(
+      `${failed.length} failed (${failed.map((outcome) => outcome.display ?? outcome.name).join(', ')})`,
+    )
   if (held.length) parts.push(`${held.length} held back`)
   // The one layer a swap cannot load. The machine keeps running the old supervisor until a person stops and
   // starts a host: said plainly, never counted as an update that took.
@@ -1603,7 +1612,11 @@ export function nightReport(input: NightlyInput, at: string): NightlyResult {
   for (const outcome of report.projects)
     // `self` is the host that took the night: it swapped its own core, and the record is read on the rails of
     // every window of the machine, where "this window" would name the wrong one.
-    lines.push(outcome.result === 'self' ? `${outcome.name} — restarted itself` : outcomeLine(outcome))
+    lines.push(
+      outcome.result === 'self'
+        ? `${outcome.display ?? outcome.name} — restarted itself`
+        : outcomeLine(outcome),
+    )
   const line = parts.length ? `Nightly update: ${parts.join(' · ')}` : undefined
   const installFailed = pull?.ok === true && pull.install === 'failed'
   const wrong = (pull !== undefined && !pull.ok && !diverged) || failed.length > 0 || installFailed

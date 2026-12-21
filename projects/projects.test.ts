@@ -1886,3 +1886,65 @@ test('projects sharing a folder name are disambiguated by their nearest differin
     ['/u/.ultimate/projects/web-11111111', '/u/.ultimate/projects/web-22222222'],
   )
 })
+
+test('restart summaries keep name as the folder name and render display when colliding', () => {
+  const plan = restartPlan(
+    [
+      {
+        name: 'web',
+        display: 'web (wt-1)',
+        home: '/u/.ultimate/projects/web-11111111',
+        self: false,
+        origin: 'http://127.0.0.1:4748',
+        restart: true,
+        build: 'b1',
+      },
+      {
+        name: 'web',
+        display: 'web (wt-2)',
+        home: '/u/.ultimate/projects/web-22222222',
+        self: true,
+        restart: true,
+        build: 'b1',
+      },
+    ],
+    {},
+    10_000,
+  )
+  assert.equal(plan[0].name, 'web')
+  assert.equal(plan[0].display, 'web (wt-1)')
+  assert.equal(plan[1].name, 'web')
+  assert.equal(plan[1].display, 'web (wt-2)')
+
+  assert.equal(
+    outcomeLine({ name: 'web', display: 'web (wt-1)', result: 'restarted', seconds: 3 }),
+    'web (wt-1) — restarted in 3s',
+  )
+  assert.equal(
+    outcomeLine({ name: 'web', display: 'web (wt-1)', result: 'held', reason: 'tried 2 min ago' }),
+    'web (wt-1) — held, tried 2 min ago',
+  )
+  assert.equal(
+    outcomeLine({ name: 'web', display: 'web (wt-2)', result: 'self' }),
+    'web (wt-2) — this window restarts itself',
+  )
+
+  const report = nightReport(
+    {
+      kind: 'ran',
+      report: {
+        projects: [
+          { name: 'web', display: 'web (wt-1)', result: 'failed', reason: 'no answer in 20s' },
+          { name: 'web', display: 'web (wt-2)', result: 'self' },
+        ],
+        restartSelf: true,
+      },
+    },
+    '2026-11-11T03:00:10.000Z',
+  )
+  assert.match(report.line ?? '', /1 failed \(web \(wt-1\)\)/)
+  assert.deepEqual(report.lines, [
+    'web (wt-1) — no answer in 20s',
+    'web (wt-2) — restarted itself',
+  ])
+})

@@ -558,6 +558,7 @@ function toRow(
   measurements?: Measurements,
   shownAt?: number,
   restart?: boolean,
+  display?: string,
 ): Project {
   const cmd = command(project.root)
   const origin = project.running ? hostOrigin(project.running.url) : undefined
@@ -565,6 +566,7 @@ function toRow(
   const repo = cachedRepo(project.root)
   return {
     name: project.name,
+    ...(display && display !== project.name ? { display } : {}),
     root: project.root ?? '',
     home: project.home,
     current: project.current,
@@ -1154,14 +1156,18 @@ async function candidatesOf(ctx: Context, signal: AbortSignal): Promise<Candidat
     })),
   )
   const labels = projectLabels(rows)
-  const labelOf = (row: HostProject) => labels.get(projectKey(row))?.display ?? row.name
+  const displayOf = (row: HostProject) => {
+    const label = labels.get(projectKey(row))?.display
+    return label && label !== row.name ? label : undefined
+  }
   return Promise.all(
     rows.map(async (row): Promise<Candidate> => {
-      const name = labelOf(row)
+      const display = displayOf(row)
       if (row.current) {
         const here = await localState(ctx)
         return {
-          name,
+          name: row.name,
+          ...(display ? { display } : {}),
           home: row.home,
           self: true,
           restart: here.restart,
@@ -1172,13 +1178,14 @@ async function candidatesOf(ctx: Context, signal: AbortSignal): Promise<Candidat
       // The lock is third-party input, so its address passes `hostOrigin` here as it does everywhere else;
       // one that names no address of this machine is nowhere to ask, and is not a candidate.
       const origin = row.running ? hostOrigin(row.running.url) : undefined
-      if (!origin) return { name, home: row.home, self: false }
+      if (!origin) return { name: row.name, ...(display ? { display } : {}), home: row.home, self: false }
       const [answer, refreshed] = await Promise.all([
         ask(origin, signal).catch(() => undefined),
         askRefreshed(origin, signal),
       ])
       return {
-        name,
+        name: row.name,
+        ...(display ? { display } : {}),
         home: row.home,
         self: false,
         origin,
@@ -1206,9 +1213,13 @@ async function candidatesOf(ctx: Context, signal: AbortSignal): Promise<Candidat
  * seconds, counted from the answer, since the type-checking before it is not time the new core had).
  */
 async function restartHost(
-  target: { name: string; origin: string },
+  target: { name: string; display?: string; origin: string },
   signal: AbortSignal,
 ): Promise<RestartOutcome> {
+  const identity = {
+    name: target.name,
+    ...(target.display ? { display: target.display } : {}),
+  }
   const started = Date.now()
   try {
     const response = await fetch(`${target.origin}/api/restart`, {
@@ -1223,13 +1234,13 @@ async function restartHost(
     }
     if (!response.ok)
       return {
-        name: target.name,
+        ...identity,
         result: 'failed',
         reason: `refused: ${typeof body.error === 'string' ? body.error : `HTTP ${response.status}`}`,
       }
     const announced = asCount(body.generation)
     if (announced === null)
-      return { name: target.name, result: 'failed', reason: 'the answer named no generation' }
+      return { ...identity, result: 'failed', reason: 'the answer named no generation' }
     // The serving deadline starts **now**, when the new core is prepared: the time the supervisor spent
     // type-checking is not time the new generation had to serve, and a slow acceptance must not turn a host
     // that came back into a failure.
@@ -1241,14 +1252,14 @@ async function restartHost(
         answered = true
         if (restartServed(answer, announced))
           return {
-            name: target.name,
+            ...identity,
             result: 'restarted',
             seconds: Math.round((Date.now() - started) / 1000),
           }
       }
       if (Date.now() > deadline)
         return {
-          name: target.name,
+          ...identity,
           result: 'failed',
           reason: answered
             ? `no new generation in ${START_WAIT / 1000}s`
@@ -1258,8 +1269,8 @@ async function restartHost(
     }
   } catch (error) {
     if ((error as Error | undefined)?.name === 'TimeoutError')
-      return { name: target.name, result: 'failed', reason: `no answer in ${SWAP_WAIT / 1000}s` }
-    return { name: target.name, result: 'failed', reason: reason(error) }
+      return { ...identity, result: 'failed', reason: `no answer in ${SWAP_WAIT / 1000}s` }
+    return { ...identity, result: 'failed', reason: reason(error) }
   }
 }
 
@@ -1332,11 +1343,15 @@ async function updateAndRestart(ctx: Context): Promise<UpdateReport> {
   const projects: RestartOutcome[] = []
   let restartSelf = false
   for (const target of plan) {
+    const identity = {
+      name: target.name,
+      ...(target.display ? { display: target.display } : {}),
+    }
     // Held first, this window's own host included: the anti-loop is about the pair home+build, not about who
     // restarts it, so a swap that was rolled back is not asked for again inside the window.
     if (target.held !== undefined) {
       projects.push({
-        name: target.name,
+        ...identity,
         result: 'held',
         reason: `tried ${ago(target.held, now)}`,
       })
@@ -1344,11 +1359,11 @@ async function updateAndRestart(ctx: Context): Promise<UpdateReport> {
     }
     if (target.self) {
       restartSelf = true
-      projects.push({ name: target.name, result: 'self' })
+      projects.push({ ...identity, result: 'self' })
       continue
     }
     if (!target.origin) continue
-    projects.push(await restartHost({ name: target.name, origin: target.origin }, own))
+    projects.push(await restartHost({ ...identity, origin: target.origin }, own))
   }
   return { ...(pull ? { pull } : {}), ...(diverged ? { diverged } : {}), projects, restartSelf }
 }
@@ -1620,13 +1635,19 @@ export const actions = {
       userHome(),
     )
     const splash = splashEnabled(settings.settings)
+    const labels = projectLabels(projects)
+    const displayOf = (project: HostProject) => labels.get(projectKey(project))?.display
     const at = new Date().toISOString()
     // The stamp of a row is the one of **its** home; a stamp of a home that is not a project of this
     // machine any more matches no row and is simply not used.
     const stamp = (project: HostProject) => stamps[project.home]
     if (!wantsMeasurement(args))
       return {
-        projects: ordered(projects.map((project) => toRow(project, undefined, stamp(project)))),
+        projects: ordered(
+          projects.map((project) =>
+            toRow(project, undefined, stamp(project), undefined, displayOf(project)),
+          ),
+        ),
         at,
         splash,
         ...(clone ? { clone } : {}),
@@ -1641,12 +1662,13 @@ export const actions = {
     // host's is that host's answer: the row carries it and nothing else does.
     const lines = await Promise.all(
       projects.map(async (project): Promise<Project> => {
+        const display = displayOf(project)
         // This window's project: the measurements are this host's, with no trip at all.
-        if (project.current) return toRow(project, here, stamp(project), clone?.restart)
+        if (project.current) return toRow(project, here, stamp(project), clone?.restart, display)
         // Stopped: there is no one to ask, and the screen shows the command in place of the measurement.
-        if (!project.running) return toRow(project, undefined, stamp(project))
+        if (!project.running) return toRow(project, undefined, stamp(project), undefined, display)
         const origin = hostOrigin(project.running.url)
-        if (!origin) return toRow(project, undefined, stamp(project))
+        if (!origin) return toRow(project, undefined, stamp(project), undefined, display)
         try {
           const answer = await ask(origin, ctx.signal)
           return toRow(
@@ -1654,6 +1676,7 @@ export const actions = {
             { ...answer, at: new Date().toISOString() },
             stamp(project),
             answer.restart,
+            display,
           )
         } catch (error) {
           return toRow(
@@ -1665,6 +1688,8 @@ export const actions = {
               at: new Date().toISOString(),
             },
             stamp(project),
+            undefined,
+            display,
           )
         }
       }),
