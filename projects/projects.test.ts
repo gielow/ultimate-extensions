@@ -70,6 +70,9 @@ import {
   stamped,
   SHOWN_CAP,
   projectHome,
+  projectKey,
+  projectLabels,
+  projectTarget,
   initials,
   linkOf,
   measured,
@@ -79,6 +82,7 @@ import {
   repoLocked,
   repoSlug,
   repoVisibility,
+  resolveProject,
   stateWord,
   questions,
   canStop,
@@ -92,6 +96,7 @@ import {
   stemOf,
   splashLabel,
   sumLine,
+  targetArgument,
   uniqueByRoot,
   userSettings,
   splashEnabled,
@@ -647,13 +652,13 @@ test('the wave keeps one measurement per project that is up, with the time of th
     ],
   }
   const measurements = readingWave(section)
-  assert.deepEqual(Object.keys(measurements).sort(), ['inventory-api', 'questions-only', 'stuck'])
+  assert.deepEqual(Object.keys(measurements).sort(), ['/projects/inventory-api', '/s', '/t'])
   // The time is the reading's, not now's: the tile shows when the indicator is from.
-  assert.equal(measurements['inventory-api'].at, section.at)
-  assert.equal(measurements['inventory-api'].working, 2)
-  assert.equal(measurements['inventory-api'].openQuestions, 1)
+  assert.equal(measurements['/projects/inventory-api'].at, section.at)
+  assert.equal(measurements['/projects/inventory-api'].working, 2)
+  assert.equal(measurements['/projects/inventory-api'].openQuestions, 1)
   // The silence of a stuck host arrives as `null` with the reason, not as zero.
-  assert.deepEqual(measurements['stuck'], {
+  assert.deepEqual(measurements['/t'], {
     working: null,
     openQuestions: null,
     reason: 'no answer in 3s',
@@ -661,7 +666,7 @@ test('the wave keeps one measurement per project that is up, with the time of th
   })
   // A measured zero stays zero (and not `null`): it is an answer, not an absence.
   assert.deepEqual(readingWave({ at: section.at, splash: true, projects: [running(0, 0)] }), {
-    'inventory-api': { working: 0, openQuestions: 0, at: section.at },
+    '/projects/inventory-api': { working: 0, openQuestions: 0, at: section.at },
   })
   // Each row keeps the time **its own** host answered: a slow host in the wave does not make the others
   // claim an older reading.
@@ -672,13 +677,36 @@ test('the wave keeps one measurement per project that is up, with the time of th
       projects: [{ ...running(2, 1), measuredAt: '2026-11-10T03:22:40.000Z' }],
     }),
     {
-      'inventory-api': {
+      '/projects/inventory-api': {
         working: 2,
         openQuestions: 1,
         at: '2026-11-10T03:22:40.000Z',
       },
     },
   )
+  // Two projects sharing a folder name keep separate measurements, keyed by their homes.
+  const pair: Section = {
+    at: section.at,
+    splash: true,
+    projects: [
+      {
+        ...running(2, 1),
+        name: 'web',
+        root: '/work/trees/wt-1/src/packages/web',
+        home: '/u/.ultimate/projects/web-11111111',
+      },
+      {
+        ...running(0, 0),
+        name: 'web',
+        root: '/work/trees/wt-2/src/packages/web',
+        home: '/u/.ultimate/projects/web-22222222',
+      },
+    ],
+  }
+  assert.deepEqual(readingWave(pair), {
+    '/u/.ultimate/projects/web-11111111': { working: 2, openQuestions: 1, at: section.at },
+    '/u/.ultimate/projects/web-22222222': { working: 0, openQuestions: 0, at: section.at },
+  })
   // No project up: no measurement, and no invented entry.
   assert.deepEqual(readingWave({ at: section.at, splash: true, projects: [stopped] }), {})
 })
@@ -1721,4 +1749,202 @@ test('the chip is drawn only with a visibility that was really read, and locks w
   assert.equal(repoLocked({ name: 'owner/repo', visibility: 'private' }), true)
   assert.equal(repoLocked({ name: 'owner/repo', visibility: 'internal' }), true)
   assert.equal(repoLocked({ name: 'owner/repo', visibility: 'public' }), false)
+})
+
+test('actions address a project by home, keeping unique names working and refusing ambiguous ones', () => {
+  const userHome = '/Users/alice'
+  const projects = [
+    {
+      name: 'web',
+      root: '/Users/alice/worktrees/wt-1/src/packages/web',
+      home: '/Users/alice/.ultimate/projects/web-11111111',
+    },
+    {
+      name: 'web',
+      root: '/Users/alice/worktrees/wt-2/src/packages/web',
+      home: '/Users/alice/.ultimate/projects/web-22222222',
+    },
+    {
+      name: 'analytics',
+      root: '/Users/alice/src/analytics',
+      home: '/Users/alice/.ultimate/projects/analytics-33333333',
+    },
+  ]
+
+  assert.deepEqual(targetArgument({ home: ' ~/.ultimate/projects/web-22222222 ' }), {
+    home: '~/.ultimate/projects/web-22222222',
+  })
+  assert.deepEqual(targetArgument({ name: 'analytics' }), { name: 'analytics' })
+  assert.deepEqual(projectTarget(projects[0]), { home: projects[0].home })
+  assert.deepEqual(projectTarget({ name: 'analytics' }), { name: 'analytics' })
+  for (const bad of [null, undefined, 'web', [], {}, { home: '  ', name: '' }])
+    assert.throws(() => targetArgument(bad), /home or name/)
+
+  // Home matches across `~` and trailing slashes, even when names collide.
+  assert.equal(
+    resolveProject(projects, { home: '~/.ultimate/projects/web-22222222/' }, userHome),
+    projects[1],
+  )
+  // Unique name keeps working for callers that do not pass `home`.
+  assert.equal(resolveProject(projects, { name: 'analytics' }, userHome), projects[2])
+  // Colliding name refuses instead of picking the first match blindly, and lists the homes.
+  assert.throws(
+    () => resolveProject(projects, { name: 'web' }, userHome),
+    /Multiple projects are called "web".*web-11111111.*web-22222222/,
+  )
+  assert.throws(
+    () => resolveProject(projects, { home: '~/.ultimate/projects/missing-00000000' }, userHome),
+    /Unknown project home/,
+  )
+  assert.throws(() => resolveProject(projects, { name: 'missing' }, userHome), /Unknown project/)
+})
+
+test('projects sharing a folder name are disambiguated by their nearest differing ancestor', () => {
+  const rows = [
+    {
+      name: 'analytics',
+      root: '/Users/alice/src/analytics',
+      home: '/Users/alice/.ultimate/projects/analytics-00000000',
+    },
+    {
+      name: 'web',
+      root: '/Users/alice/src/monorepo/packages/web',
+      home: '/Users/alice/.ultimate/projects/web-aaaaaaaa',
+    },
+    {
+      name: 'web',
+      root: '/Users/alice/worktrees/wt-1/src/packages/web',
+      home: '/Users/alice/.ultimate/projects/web-11111111',
+    },
+    {
+      name: 'web',
+      root: '/Users/alice/worktrees/wt-2/src/packages/web',
+      home: '/Users/alice/.ultimate/projects/web-22222222',
+    },
+  ]
+
+  const labels = projectLabels(rows)
+  // Unique names stay completely untouched.
+  assert.deepEqual(labels.get(projectKey(rows[0])), {
+    display: 'analytics',
+    initialsSource: 'analytics',
+    toneSource: 'analytics',
+  })
+  // Colliding worktree folders pick the nearest differing ancestor (`monorepo`, `wt-1`, `wt-2`).
+  assert.deepEqual(labels.get(projectKey(rows[1])), {
+    display: 'web (monorepo)',
+    qualifier: 'monorepo',
+    initialsSource: 'monorepo',
+    toneSource: 'web-monorepo',
+  })
+  assert.deepEqual(labels.get(projectKey(rows[2])), {
+    display: 'web (wt-1)',
+    qualifier: 'wt-1',
+    initialsSource: 'wt-1',
+    toneSource: 'web-wt-1',
+  })
+  assert.deepEqual(labels.get(projectKey(rows[3])), {
+    display: 'web (wt-2)',
+    qualifier: 'wt-2',
+    initialsSource: 'wt-2',
+    toneSource: 'web-wt-2',
+  })
+
+  // Initials tell the colliding tiles apart (`W1`, `W2`, `MO`) and tones stay in one family with distinct shades.
+  assert.equal(initials(labels.get(projectKey(rows[2]))!.initialsSource), 'W1')
+  assert.equal(initials(labels.get(projectKey(rows[3]))!.initialsSource), 'W2')
+  const family = rows.map((row) => labels.get(projectKey(row))!.toneSource)
+  assert.notDeepEqual(
+    colourOf(labels.get(projectKey(rows[2]))!.toneSource, family),
+    colourOf(labels.get(projectKey(rows[3]))!.toneSource, family),
+  )
+
+  // `tileTitle` uses the disambiguated label when supplied.
+  assert.equal(
+    tileTitle(stopped, undefined, undefined, 'web (wt-1)'),
+    'web (wt-1) — stopped, click to start it',
+  )
+
+  // Different-depth branches that land on the same segment name qualify with their parent segment.
+  const nested = [
+    { name: 'app', root: '/work/wt-1/src/packages/app', home: '/u/.ultimate/projects/app-11111111' },
+    { name: 'app', root: '/work/wt-2/src/packages/app', home: '/u/.ultimate/projects/app-22222222' },
+    { name: 'app', root: '/other/wt-1/packages/app', home: '/u/.ultimate/projects/app-33333333' },
+  ]
+  const nestedLabels = projectLabels(nested)
+  assert.equal(nestedLabels.get(projectKey(nested[0]))?.qualifier, 'work/wt-1')
+  assert.equal(nestedLabels.get(projectKey(nested[1]))?.qualifier, 'wt-2')
+  assert.equal(nestedLabels.get(projectKey(nested[2]))?.qualifier, 'other/wt-1')
+
+  // Unstamped projects with the same name break ties deterministically by home.
+  const tied = ordered([
+    { name: 'web', home: '/u/.ultimate/projects/web-22222222', current: false },
+    { name: 'web', home: '/u/.ultimate/projects/web-11111111', current: false },
+  ])
+  assert.deepEqual(
+    tied.map((item) => item.home),
+    ['/u/.ultimate/projects/web-11111111', '/u/.ultimate/projects/web-22222222'],
+  )
+})
+
+test('restart summaries keep name as the folder name and render display when colliding', () => {
+  const plan = restartPlan(
+    [
+      {
+        name: 'web',
+        display: 'web (wt-1)',
+        home: '/u/.ultimate/projects/web-11111111',
+        self: false,
+        origin: 'http://127.0.0.1:4748',
+        restart: true,
+        build: 'b1',
+      },
+      {
+        name: 'web',
+        display: 'web (wt-2)',
+        home: '/u/.ultimate/projects/web-22222222',
+        self: true,
+        restart: true,
+        build: 'b1',
+      },
+    ],
+    {},
+    10_000,
+  )
+  assert.equal(plan[0].name, 'web')
+  assert.equal(plan[0].display, 'web (wt-1)')
+  assert.equal(plan[1].name, 'web')
+  assert.equal(plan[1].display, 'web (wt-2)')
+
+  assert.equal(
+    outcomeLine({ name: 'web', display: 'web (wt-1)', result: 'restarted', seconds: 3 }),
+    'web (wt-1) — restarted in 3s',
+  )
+  assert.equal(
+    outcomeLine({ name: 'web', display: 'web (wt-1)', result: 'held', reason: 'tried 2 min ago' }),
+    'web (wt-1) — held, tried 2 min ago',
+  )
+  assert.equal(
+    outcomeLine({ name: 'web', display: 'web (wt-2)', result: 'self' }),
+    'web (wt-2) — this window restarts itself',
+  )
+
+  const report = nightReport(
+    {
+      kind: 'ran',
+      report: {
+        projects: [
+          { name: 'web', display: 'web (wt-1)', result: 'failed', reason: 'no answer in 20s' },
+          { name: 'web', display: 'web (wt-2)', result: 'self' },
+        ],
+        restartSelf: true,
+      },
+    },
+    '2026-11-11T03:00:10.000Z',
+  )
+  assert.match(report.line ?? '', /1 failed \(web \(wt-1\)\)/)
+  assert.deepEqual(report.lines, [
+    'web (wt-1) — no answer in 20s',
+    'web (wt-2) — restarted itself',
+  ])
 })

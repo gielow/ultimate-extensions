@@ -17,11 +17,17 @@ export interface Repo {
 
 /** A project of the machine, as the rail shows it. */
 export interface Project {
+  /** The project's own name (from `project.json` or folder basename): what actions accept when unique. */
   name: string
+  /**
+   * The disambiguated screen label when another project shares `name` (for example `web (wt-1)`).
+   * Absent when `name` is unique, so `name` keeps meaning what actions accept.
+   */
+  display?: string
   /** The full path, which goes in the tile's panel. */
   root: string
   /**
-   * The home this row — and every action that speaks its name — addresses. Two homes can be the same
+   * The home this row — and every action targeting it — addresses. Two homes can be the same
    * project (an instance with its own `ULTIMATE_HOME`): the rail keeps one tile per project, and the
    * panel says which home it is.
    */
@@ -211,7 +217,10 @@ export type PullResult =
 
 /** What became of one host the button tried to restart. */
 export interface RestartOutcome {
+  /** The project's own name, matching what actions accept when unique. */
   name: string
+  /** The disambiguated label shown in summary lines when another project shares `name`. */
+  display?: string
   /**
    * `restarted`: the generation that was announced now serves. `failed`: it did not come back in the
    * deadline. `held`: the same host on the same build was tried inside the anti-loop window. `self`: this

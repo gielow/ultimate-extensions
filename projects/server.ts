@@ -174,15 +174,19 @@ import {
   hostOrigin,
   lockPort,
   projectHome,
+  projectKey,
+  projectLabels,
   repoSlug,
   repoVisibility,
+  resolveProject,
   startProgram,
+  targetArgument,
   uniqueByRoot,
   userSettings,
   splashEnabled,
   withoutHidden,
 } from './projects.ts'
-import type { Candidate, Planned } from './projects.ts'
+import type { Candidate, Planned, ProjectTarget } from './projects.ts'
 import type {
   Clone,
   Diverged,
@@ -554,6 +558,7 @@ function toRow(
   measurements?: Measurements,
   shownAt?: number,
   restart?: boolean,
+  display?: string,
 ): Project {
   const cmd = command(project.root)
   const origin = project.running ? hostOrigin(project.running.url) : undefined
@@ -561,6 +566,7 @@ function toRow(
   const repo = cachedRepo(project.root)
   return {
     name: project.name,
+    ...(display && display !== project.name ? { display } : {}),
     root: project.root ?? '',
     home: project.home,
     current: project.current,
@@ -581,23 +587,11 @@ function toRow(
   }
 }
 
-/** The name the action received, or an error: project names, never paths. */
-function nameArgument(args: JsonValue): string {
-  const value =
-    args && typeof args === 'object' && !Array.isArray(args)
-      ? (args as { name?: unknown }).name
-      : undefined
-  if (typeof value !== 'string' || !value.trim()) throw new Error('name must be a project name')
-  return value.trim()
-}
-
-/** The project by name, read from disk now (`host.projects()` reads the lock on every call). The list is
- * the one the actions address — one row per project, the homes the rail hides included: hiding is a
- * display decision, and a hidden project is still a project. */
-async function findProject(ctx: Context, name: string): Promise<HostProject> {
-  const project = uniqueByRoot(await ctx.host.projects()).find((item) => item.name === name)
-  if (!project) throw new Error(`Unknown project ${JSON.stringify(name)}`)
-  return project
+/** The project by home (preferred) or unique name, read from disk now (`host.projects()` reads the lock on
+ * every call). The list is the one the actions address — one row per project, the homes the rail hides
+ * included: hiding is a display decision, and a hidden project is still a project. */
+async function findProject(ctx: Context, target: ProjectTarget): Promise<HostProject> {
+  return resolveProject(uniqueByRoot(await ctx.host.projects()), target, userHome())
 }
 
 /** What a lock that names no address of this machine is reported as. */
@@ -1161,12 +1155,19 @@ async function candidatesOf(ctx: Context, signal: AbortSignal): Promise<Candidat
       shownAt: stamps[project.home],
     })),
   )
+  const labels = projectLabels(rows)
+  const displayOf = (row: HostProject) => {
+    const label = labels.get(projectKey(row))?.display
+    return label && label !== row.name ? label : undefined
+  }
   return Promise.all(
     rows.map(async (row): Promise<Candidate> => {
+      const display = displayOf(row)
       if (row.current) {
         const here = await localState(ctx)
         return {
           name: row.name,
+          ...(display ? { display } : {}),
           home: row.home,
           self: true,
           restart: here.restart,
@@ -1177,13 +1178,14 @@ async function candidatesOf(ctx: Context, signal: AbortSignal): Promise<Candidat
       // The lock is third-party input, so its address passes `hostOrigin` here as it does everywhere else;
       // one that names no address of this machine is nowhere to ask, and is not a candidate.
       const origin = row.running ? hostOrigin(row.running.url) : undefined
-      if (!origin) return { name: row.name, home: row.home, self: false }
+      if (!origin) return { name: row.name, ...(display ? { display } : {}), home: row.home, self: false }
       const [answer, refreshed] = await Promise.all([
         ask(origin, signal).catch(() => undefined),
         askRefreshed(origin, signal),
       ])
       return {
         name: row.name,
+        ...(display ? { display } : {}),
         home: row.home,
         self: false,
         origin,
@@ -1211,9 +1213,13 @@ async function candidatesOf(ctx: Context, signal: AbortSignal): Promise<Candidat
  * seconds, counted from the answer, since the type-checking before it is not time the new core had).
  */
 async function restartHost(
-  target: { name: string; origin: string },
+  target: { name: string; display?: string; origin: string },
   signal: AbortSignal,
 ): Promise<RestartOutcome> {
+  const identity = {
+    name: target.name,
+    ...(target.display ? { display: target.display } : {}),
+  }
   const started = Date.now()
   try {
     const response = await fetch(`${target.origin}/api/restart`, {
@@ -1228,13 +1234,13 @@ async function restartHost(
     }
     if (!response.ok)
       return {
-        name: target.name,
+        ...identity,
         result: 'failed',
         reason: `refused: ${typeof body.error === 'string' ? body.error : `HTTP ${response.status}`}`,
       }
     const announced = asCount(body.generation)
     if (announced === null)
-      return { name: target.name, result: 'failed', reason: 'the answer named no generation' }
+      return { ...identity, result: 'failed', reason: 'the answer named no generation' }
     // The serving deadline starts **now**, when the new core is prepared: the time the supervisor spent
     // type-checking is not time the new generation had to serve, and a slow acceptance must not turn a host
     // that came back into a failure.
@@ -1246,14 +1252,14 @@ async function restartHost(
         answered = true
         if (restartServed(answer, announced))
           return {
-            name: target.name,
+            ...identity,
             result: 'restarted',
             seconds: Math.round((Date.now() - started) / 1000),
           }
       }
       if (Date.now() > deadline)
         return {
-          name: target.name,
+          ...identity,
           result: 'failed',
           reason: answered
             ? `no new generation in ${START_WAIT / 1000}s`
@@ -1263,8 +1269,8 @@ async function restartHost(
     }
   } catch (error) {
     if ((error as Error | undefined)?.name === 'TimeoutError')
-      return { name: target.name, result: 'failed', reason: `no answer in ${SWAP_WAIT / 1000}s` }
-    return { name: target.name, result: 'failed', reason: reason(error) }
+      return { ...identity, result: 'failed', reason: `no answer in ${SWAP_WAIT / 1000}s` }
+    return { ...identity, result: 'failed', reason: reason(error) }
   }
 }
 
@@ -1337,11 +1343,15 @@ async function updateAndRestart(ctx: Context): Promise<UpdateReport> {
   const projects: RestartOutcome[] = []
   let restartSelf = false
   for (const target of plan) {
+    const identity = {
+      name: target.name,
+      ...(target.display ? { display: target.display } : {}),
+    }
     // Held first, this window's own host included: the anti-loop is about the pair home+build, not about who
     // restarts it, so a swap that was rolled back is not asked for again inside the window.
     if (target.held !== undefined) {
       projects.push({
-        name: target.name,
+        ...identity,
         result: 'held',
         reason: `tried ${ago(target.held, now)}`,
       })
@@ -1349,11 +1359,11 @@ async function updateAndRestart(ctx: Context): Promise<UpdateReport> {
     }
     if (target.self) {
       restartSelf = true
-      projects.push({ name: target.name, result: 'self' })
+      projects.push({ ...identity, result: 'self' })
       continue
     }
     if (!target.origin) continue
-    projects.push(await restartHost({ name: target.name, origin: target.origin }, own))
+    projects.push(await restartHost({ ...identity, origin: target.origin }, own))
   }
   return { ...(pull ? { pull } : {}), ...(diverged ? { diverged } : {}), projects, restartSelf }
 }
@@ -1419,14 +1429,17 @@ async function dropPastNights(day: string) {
  */
 async function workingElsewhere(ctx: Context, signal: AbortSignal): Promise<string[]> {
   const rows = uniqueByRoot((await ctx.host.projects()).filter((project) => project.root))
+  const labels = projectLabels(rows)
+  const labelOf = (row: HostProject) => labels.get(projectKey(row))?.display ?? row.name
   const answers = await Promise.all(
     rows.map(async (row): Promise<{ name: string; working: number | null }> => {
-      if (row.current) return { name: row.name, working: workingNow(ctx) }
+      const name = labelOf(row)
+      if (row.current) return { name, working: workingNow(ctx) }
       // The lock is third-party input: an address that does not pass `hostOrigin` is nowhere to ask.
       const origin = row.running ? hostOrigin(row.running.url) : undefined
-      if (!origin) return { name: row.name, working: null }
+      if (!origin) return { name, working: null }
       const answer = await ask(origin, signal).catch(() => undefined)
-      return { name: row.name, working: answer?.working ?? null }
+      return { name, working: answer?.working ?? null }
     }),
   )
   return workingNames(answers)
@@ -1622,13 +1635,19 @@ export const actions = {
       userHome(),
     )
     const splash = splashEnabled(settings.settings)
+    const labels = projectLabels(projects)
+    const displayOf = (project: HostProject) => labels.get(projectKey(project))?.display
     const at = new Date().toISOString()
     // The stamp of a row is the one of **its** home; a stamp of a home that is not a project of this
     // machine any more matches no row and is simply not used.
     const stamp = (project: HostProject) => stamps[project.home]
     if (!wantsMeasurement(args))
       return {
-        projects: ordered(projects.map((project) => toRow(project, undefined, stamp(project)))),
+        projects: ordered(
+          projects.map((project) =>
+            toRow(project, undefined, stamp(project), undefined, displayOf(project)),
+          ),
+        ),
         at,
         splash,
         ...(clone ? { clone } : {}),
@@ -1643,12 +1662,13 @@ export const actions = {
     // host's is that host's answer: the row carries it and nothing else does.
     const lines = await Promise.all(
       projects.map(async (project): Promise<Project> => {
+        const display = displayOf(project)
         // This window's project: the measurements are this host's, with no trip at all.
-        if (project.current) return toRow(project, here, stamp(project), clone?.restart)
+        if (project.current) return toRow(project, here, stamp(project), clone?.restart, display)
         // Stopped: there is no one to ask, and the screen shows the command in place of the measurement.
-        if (!project.running) return toRow(project, undefined, stamp(project))
+        if (!project.running) return toRow(project, undefined, stamp(project), undefined, display)
         const origin = hostOrigin(project.running.url)
-        if (!origin) return toRow(project, undefined, stamp(project))
+        if (!origin) return toRow(project, undefined, stamp(project), undefined, display)
         try {
           const answer = await ask(origin, ctx.signal)
           return toRow(
@@ -1656,6 +1676,7 @@ export const actions = {
             { ...answer, at: new Date().toISOString() },
             stamp(project),
             answer.restart,
+            display,
           )
         } catch (error) {
           return toRow(
@@ -1667,6 +1688,8 @@ export const actions = {
               at: new Date().toISOString(),
             },
             stamp(project),
+            undefined,
+            display,
           )
         }
       }),
@@ -1743,7 +1766,7 @@ export const actions = {
    * that does not answer returns `null` on both and the reason, never zero.
    */
   async measure(args: JsonValue, ctx: Context): Promise<Measurement> {
-    const project = await findProject(ctx, nameArgument(args))
+    const project = await findProject(ctx, targetArgument(args))
     // This window's project: the measurements are this host's, with no trip at all.
     if (project.current)
       return {
@@ -1838,11 +1861,10 @@ export const actions = {
    * is.
    */
   async start(args: JsonValue, ctx: Context): Promise<Project> {
-    const name = nameArgument(args)
-    const project = await findProject(ctx, name)
+    const project = await findProject(ctx, targetArgument(args))
     // The guard is the live pid: a dead pid's lock is a stopped project, and it is the `undefined` here.
     if (project.running) return toRow(project)
-    if (project.current) throw new Error(`${name} runs this window`)
+    if (project.current) throw new Error(`${project.name} runs this window`)
     return bringUp(ctx, project, { log: join(project.home, LOG) })
   },
 
@@ -1884,15 +1906,8 @@ export const actions = {
       if (hidden) await showAgain(ctx, existing.home)
       return { created: false, project, ...(hidden ? { unhidden: true } : {}) }
     }
-    // Two folders with the same project name cannot be told apart here: the actions speak by name, and a
-    // second `app` would make the first's tile answer for the second (and stop it in its place).
-    const namesake = projects.find((project) => project.name === basename(root))
-    if (namesake)
-      throw new Error(
-        `A project called ${basename(root)} already exists (${namesake.root ?? namesake.home}); two projects with the same folder name cannot be told apart here`,
-      )
     // New folder: the home is born with the host, so the log stays in a temporary directory until it
-    // answers.
+    // answers. Actions address projects by `home`, so two folders with the same basename coexist cleanly.
     const temp = await mkdtemp(join(tmpdir(), 'ultimate-projects-'))
     try {
       const project: HostProject = {
@@ -1901,9 +1916,13 @@ export const actions = {
         home: projectHome(root, userHome()),
         current: false,
       }
+      const brought = await bringUp(ctx, project, { log: join(temp, LOG), newFolder: true })
+      const registered = (await ctx.host.projects()).find((item) => item.home === project.home)
       return {
         created: true,
-        project: await bringUp(ctx, project, { log: join(temp, LOG), newFolder: true }),
+        project: registered
+          ? toRow({ ...registered, ...(brought.running ? { running: brought.running } : {}) })
+          : brought,
       }
     } finally {
       await rm(temp, { recursive: true, force: true })
@@ -1916,13 +1935,13 @@ export const actions = {
    * and nothing is touched until the same action arrives with `confirm: true`.
    */
   async stop(args: JsonValue, ctx: Context): Promise<StopResult> {
-    const name = nameArgument(args)
     const confirm =
       args && typeof args === 'object' && !Array.isArray(args)
         ? (args as { confirm?: unknown }).confirm === true
         : false
-    const project = await findProject(ctx, name)
-    if (project.current) throw new Error(`${name} runs this window: stop it from another window`)
+    const project = await findProject(ctx, targetArgument(args))
+    if (project.current)
+      throw new Error(`${project.name} runs this window: stop it from another window`)
     const decision = stopDecision(project.running, await remembered(project.home), confirm)
     if (decision.action === 'confirm') {
       const url = project.running ? hostOrigin(project.running.url) : undefined
@@ -1932,7 +1951,7 @@ export const actions = {
       await shutDown(project.home, decision.pid)
       await forgetRecord(project.home, decision.pid)
     }
-    return { stopped: true, project: toRow(await findProject(ctx, name)) }
+    return { stopped: true, project: toRow(await findProject(ctx, { home: project.home })) }
   },
 
   /**
@@ -1942,28 +1961,32 @@ export const actions = {
    * home out of that list is the way back (README).
    *
    * This window's project is refused: what serves the screen does not make itself disappear. So is a host
-   * that is up (stop it first — a living host is not lost behind a hidden tile) and a name this machine
+   * that is up (stop it first — a living host is not lost behind a hidden tile) and a target this machine
    * has no project for (`findProject`). As `splash`, it reads the file now, keeps every other key and
    * refuses, without writing, what it cannot rewrite whole — invalid JSON, a `projects` that is not an
    * object, a `hidden` that is not a list.
    */
   async forget(args: JsonValue, ctx: Context): Promise<ForgetResult> {
-    const name = nameArgument(args)
-    const project = await findProject(ctx, name)
+    const project = await findProject(ctx, targetArgument(args))
     if (project.current)
-      throw new Error(`${name} runs this window: a window does not hide the project that serves it`)
-    if (project.running) throw new Error(`${name} is running: stop it before hiding it from the rail`)
+      throw new Error(
+        `${project.name} runs this window: a window does not hide the project that serves it`,
+      )
+    if (project.running)
+      throw new Error(`${project.name} is running: stop it before hiding it from the rail`)
     const path = userSettings(userHome())
     await serialised(ctx, path, async () => {
       const parsed = await readSettings()
       if (parsed.problem)
-        throw new Error(`Cannot forget ${name}: ${parsed.problem}. Nothing was written`)
+        throw new Error(`Cannot forget ${project.name}: ${parsed.problem}. Nothing was written`)
       const before = parsed.settings ?? {}
       let after: Record<string, unknown>
       try {
         after = adjustHidden(before, project.home, true, userHome())
       } catch (error) {
-        throw new Error(`Cannot forget ${name}: ${path}: ${reason(error)}. Nothing was written`)
+        throw new Error(
+          `Cannot forget ${project.name}: ${path}: ${reason(error)}. Nothing was written`,
+        )
       }
       // `adjustHidden` returns the same object when the home is already hidden: nothing is rewritten for
       // nothing, and forgetting twice keeps a single entry.

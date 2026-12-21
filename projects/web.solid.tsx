@@ -131,6 +131,9 @@ import {
   canStop,
   portOf,
   presence,
+  projectKey,
+  projectLabels,
+  projectTarget,
   splashLabel,
   hasMeasurement,
   questionsTitle,
@@ -138,7 +141,7 @@ import {
   updateTitle,
   WAVE_INTERVAL,
 } from './projects.ts'
-import type { Presence } from './projects.ts'
+import type { Presence, ProjectLabel, ProjectTarget } from './projects.ts'
 import type {
   Measurement,
   NightlyView,
@@ -158,20 +161,20 @@ const ListAction = actionRef<{ measure?: boolean }, Section>('projects', 'list')
 /** `{}` → this project's rail was just shown: the machine's stamp that orders the stack in every window. */
 const ShownAction = actionRef<Record<string, never>, Shown>('projects', 'shown')
 
-/** `{ name }` → what was measured in that host now, with the time. The tile's panel asks when it opens. */
-const MeasureAction = actionRef<{ name: string }, Measurement>('projects', 'measure')
+/** `{ home }` or `{ name }` → what was measured in that host now, with the time. The tile's panel asks when it opens. */
+const MeasureAction = actionRef<ProjectTarget, Measurement>('projects', 'measure')
 
-/** `{ name }` → brings that project's host up and only returns when the port answers. */
-const StartAction = actionRef<{ name: string }, Project>('projects', 'start')
+/** `{ home }` or `{ name }` → brings that project's host up and only returns when the port answers. */
+const StartAction = actionRef<ProjectTarget, Project>('projects', 'start')
 
-/** `{ name, confirm? }` → brings that project's host down, or says that it asks for confirmation. */
-const StopAction = actionRef<{ name: string; confirm?: boolean }, StopResult>(
+/** `{ home, confirm? }` or `{ name, confirm? }` → brings that project's host down, or says that it asks for confirmation. */
+const StopAction = actionRef<ProjectTarget & { confirm?: boolean }, StopResult>(
   'projects',
   'stop',
 )
 
-/** `{ name }` → hides that project from this rail: its home enters the machine's `projects.hidden`. */
-const ForgetAction = actionRef<{ name: string }, ForgetResult>('projects', 'forget')
+/** `{ home }` or `{ name }` → hides that project from this rail: its home enters the machine's `projects.hidden`. */
+const ForgetAction = actionRef<ProjectTarget, ForgetResult>('projects', 'forget')
 
 /** `{ path }` → brings a folder's host up (or selects the project that is already that folder). */
 const CreateAction = actionRef<{ path: string }, CreateResult>('projects', 'create')
@@ -393,8 +396,8 @@ function Column() {
   })
 
   // The measurement a tile's panel made also holds for that tile on the rail, without another reading.
-  const storeMeasurement = (name: string, measurement: Measurement) =>
-    setMeasurements((before) => ({ ...before, [name]: measurement }))
+  const storeMeasurement = (key: string, measurement: Measurement) =>
+    setMeasurements((before) => ({ ...before, [key]: measurement }))
 
   // The ⟳ and every click that changes the machine read once, and take the rows from that same reading.
   const refresh = () => readWave(true)
@@ -404,10 +407,17 @@ function Column() {
   const rows = () => shown()?.projects ?? []
   const running = () => rows().filter((project) => project.running !== undefined)
   const stopped = () => rows().filter((project) => project.running === undefined)
+  const labels = createMemo(() => projectLabels(rows()))
+  const labelOf = (project: Project): ProjectLabel =>
+    labels().get(projectKey(project)) ?? {
+      display: project.name,
+      initialsSource: project.name,
+      toneSource: project.name,
+    }
   // This window's project answers from the host that is serving the screen: its dot is live and its
   // numbers are now, whether or not a wave ever came back.
   const measurementOf = (project: Project): Measurement | undefined => {
-    const wave = measurements()[project.name]
+    const wave = measurements()[projectKey(project)]
     if (!project.current) return wave
     return {
       working: workingHere(),
@@ -427,9 +437,9 @@ function Column() {
   const workingAll = () =>
     rows().filter((project) => (measured(measurementOf(project)?.working) ?? 0) > 0).length
   const sum = () => sumLine(askingAll(), workingAll())
-  // The family the tones are taken from: the names of every row, so two projects of one stem take neighbouring
-  // shades in every window they are both in.
-  const family = () => rows().map((project) => project.name)
+  // The family the tones are taken from: the tone source of every row, so two projects of one stem — or two
+  // worktrees sharing a folder name — take neighbouring shades in every window they are both in.
+  const family = () => rows().map((project) => labelOf(project).toneSource)
   // What the button at the foot of the rail promises: the clone as `list` read it (the shared clone, so any
   // reading does) and the hosts the wave saw running code the clone has moved past. Nothing is asked here:
   // the button appears from a reading the rail was going to make anyway.
@@ -470,10 +480,11 @@ function Column() {
             </button>
           }
         >
-          <For each={running()} keyed={(project) => project.home ?? project.root}>
+          <For each={running()} keyed={projectKey}>
             {(project) => (
               <Tile
                 family={family()}
+                label={labelOf(project())}
                 measurement={measurementOf(project())}
                 now={now()}
                 onChanged={refresh}
@@ -485,10 +496,11 @@ function Column() {
           <Show when={running().length > 0 && stopped().length > 0}>
             <span aria-hidden="true" class="my-1.5 h-px w-6 shrink-0 bg-foreground/20" />
           </Show>
-          <For each={stopped()} keyed={(project) => project.home ?? project.root}>
+          <For each={stopped()} keyed={projectKey}>
             {(project) => (
               <Tile
                 family={family()}
+                label={labelOf(project())}
                 measurement={measurementOf(project())}
                 now={now()}
                 onChanged={refresh}
@@ -981,14 +993,16 @@ function SplashButton(props: { splash: boolean | undefined; onChanged: () => Pro
  */
 function Tile(props: {
   project: Project
-  /** Every project of the rail, by name: what one project's tone is shaded against (`colourOf`). */
+  /** The screen label, initials source and tone source for this project (`projectLabels`). */
+  label: ProjectLabel
+  /** Every project of the rail, by tone source: what one project's tone is shaded against (`colourOf`). */
   family: readonly string[]
   /** The last measurement of the rail's wave, or the one this tile's panel made (the panel's wins). */
   measurement?: Measurement
   /** The clock the pulse is judged against: a reading older than the wave does not pulse. */
   now: number
   onChanged: () => Promise<unknown>
-  onMeasured: (name: string, measurement: Measurement) => void
+  onMeasured: (key: string, measurement: Measurement) => void
 }) {
   const { copied, copy } = useCopy()
   const [panelOpen, setPanelOpen] = createSignal(false)
@@ -1012,7 +1026,8 @@ function Tile(props: {
   // Memos, because the row object is replaced by every reading: a tile keeps its own state (an error, a
   // question it asks) unless what it shows actually changes, and its panel measures once when it opens.
   const running = createMemo(() => props.project.running !== undefined)
-  const name = createMemo(() => props.project.name)
+  const key = createMemo(() => projectKey(props.project))
+  const target = () => projectTarget(props.project)
   const port = () => portOf(props.project.running?.url)
   const link = () => linkOf(props.project)
   const state = () =>
@@ -1020,7 +1035,7 @@ function Tile(props: {
   const dot = () => presence(props.project, props.measurement, props.now)
   const questionBadge = () => questionCount(props.measurement?.openQuestions)
   const time = () => (props.measurement ? formatTime(props.measurement.at) : undefined)
-  const buttonTitle = () => tileTitle(props.project, props.measurement, time())
+  const buttonTitle = () => tileTitle(props.project, props.measurement, time(), props.label.display)
 
   // What was said of one state does not hold for the other: a new action erases the warning and the
   // question.
@@ -1036,20 +1051,20 @@ function Tile(props: {
   // The measurement is of the instant the panel opens — and the panel says when it is from. Closed, nothing
   // is measured: the tile keeps the rail's wave measurement, which is from when it was made.
   createEffect(
-    () => ({ open: panelOpen(), up: running(), project: name() }),
-    ({ open, up, project }) => {
+    () => ({ open: panelOpen(), up: running(), projectKey: key() }),
+    ({ open, up, projectKey: rowKey }) => {
       if (!open || !up) return
       let alive = true
       setMeasuring(true)
       api
-        .action(MeasureAction, { name: project })
+        .action(MeasureAction, target())
         .then((result) => {
-          if (alive) props.onMeasured(project, result)
+          if (alive) props.onMeasured(rowKey, result)
         })
         .catch((cause: unknown) => {
           // The panel invents no number: what failed becomes `unavailable` with the reason.
           if (alive)
-            props.onMeasured(project, {
+            props.onMeasured(rowKey, {
               working: null,
               openQuestions: null,
               reason: errorMessage(cause),
@@ -1138,7 +1153,7 @@ function Tile(props: {
     close()
     setPending('start')
     try {
-      await api.action(StartAction, { name: props.project.name })
+      await api.action(StartAction, target())
       await props.onChanged()
     } catch (cause) {
       setError(errorMessage(cause))
@@ -1153,7 +1168,7 @@ function Tile(props: {
     setPending('stop')
     try {
       const result = await api.action(StopAction, {
-        name: props.project.name,
+        ...target(),
         ...(confirmed ? { confirm: true } : {}),
       })
       if (result.stopped) {
@@ -1180,7 +1195,7 @@ function Tile(props: {
     setError(undefined)
     setPending('forget')
     try {
-      await api.action(ForgetAction, { name: props.project.name })
+      await api.action(ForgetAction, target())
       setForgetAsk(false)
       await props.onChanged()
     } catch (cause) {
@@ -1190,11 +1205,11 @@ function Tile(props: {
     }
   }
 
-  const letters = () => initials(props.project.name)
+  const letters = () => initials(props.label.initialsSource)
   // The tone of this project — its wash, its ink and the edge of the one this window shows. It is applied to
   // the three shapes the tile takes (this window, a host, a stopped project) so a project looks the same
   // wherever it is in the rail.
-  const tone = createMemo(() => toneStyle(props.project.name, props.family))
+  const tone = createMemo(() => toneStyle(props.label.toneSource, props.family))
   // The page a click on this tile chose, when it is this tile that was clicked: the target builds its web
   // bundle first, so the tile says so until the page paints, or the Back gesture brings this one back.
   const goingTo = () => opening()
@@ -1216,7 +1231,7 @@ function Tile(props: {
   // The `title` and the `aria-label` say the whole sentence — state, counts and the time of the
   // measurement. An action's error beats the sentence: the click that failed cannot vanish, and a click that
   // is on its way says where it goes.
-  const title = () => error() ?? (openingThis() ? `opening ${props.project.name}…` : buttonTitle())
+  const title = () => error() ?? (openingThis() ? `opening ${props.label.display}…` : buttonTitle())
   const content = () =>
     pending() === 'start' ? <LoaderCircleIcon class="size-3.5 animate-spin" /> : letters()
 
@@ -1224,6 +1239,7 @@ function Tile(props: {
     <div
       class="relative flex w-full shrink-0 justify-center"
       data-project={props.project.name}
+      data-project-home={props.project.home}
       data-status={running() ? 'running' : 'stopped'}
       // Focus and `focusin`, not `focus`: Solid attaches `onFocus` as a plain listener, and `focus` does
       // not bubble, so a tile whose button or link was reached by `Tab` would never hear it. `focusin`
@@ -1304,8 +1320,8 @@ function Tile(props: {
           >
             <div class="flex flex-col gap-2 text-[11px]">
               <div class="flex flex-col gap-0.5">
-                <span class="truncate text-[12.5px] text-foreground" title={props.project.name}>
-                  {props.project.name}
+                <span class="truncate text-[12.5px] text-foreground" title={props.label.display}>
+                  {props.label.display}
                 </span>
                 <span
                   class="truncate font-mono text-[10px] text-muted-foreground/70"
@@ -1313,8 +1329,8 @@ function Tile(props: {
                 >
                   {props.project.root}
                 </span>
-                {/* Which home the actions address: two homes can be the same project, and the name is what
-                    the actions speak. */}
+                {/* Which home the actions address: two homes can be the same project, and actions address
+                    projects by home. */}
                 <Show when={props.project.home}>
                   {(home) => (
                     <span
@@ -1452,7 +1468,7 @@ function Tile(props: {
               <Show when={forgetAsk()}>
                 <div class="flex flex-col gap-1 rounded-md bg-muted/50 p-2" data-forget={props.project.name}>
                   <p class="leading-relaxed text-muted-foreground">
-                    Hide {props.project.name} from this rail? The project's conversations stay where they
+                    Hide {props.label.display} from this rail? The project's conversations stay where they
                     are — nothing is deleted.
                   </p>
                   <p class="text-[10px] leading-relaxed break-words text-muted-foreground/60">
@@ -1803,7 +1819,16 @@ function PhoneList() {
   // A button that changes the machine measures the whole section again: what changed appears with no poll.
   const refresh = () => list.refetch().then(() => {})
   // While only one project is known there is nothing to jump between, and the section would be decoration.
-  const visible = () => !!list.error() || (list.data()?.projects.length ?? 0) >= 2
+  const rows = () => list.data()?.projects ?? []
+  const labels = createMemo(() => projectLabels(rows()))
+  const labelOf = (project: Project): ProjectLabel =>
+    labels().get(projectKey(project)) ?? {
+      display: project.name,
+      initialsSource: project.name,
+      toneSource: project.name,
+    }
+  const family = () => rows().map((item) => labelOf(item).toneSource)
+  const visible = () => !!list.error() || rows().length >= 2
   return (
     <Show when={visible()}>
       <Collapsible
@@ -1840,12 +1865,13 @@ function PhoneList() {
             when={list.error()}
             fallback={
               <For
-                each={list.data()?.projects ?? []}
-                keyed={(project) => project.home ?? project.root}
+                each={rows()}
+                keyed={projectKey}
               >
                 {(project) => (
                   <Row
-                    family={list.data()?.projects.map((item) => item.name) ?? []}
+                    family={family()}
+                    label={labelOf(project())}
                     onChanged={refresh}
                     project={project()}
                   />
@@ -1881,7 +1907,9 @@ function PhoneList() {
  */
 function Row(props: {
   project: Project
-  /** The names of every project of the machine, for the tone of this row's name. */
+  /** The screen label and tone source for this project (`projectLabels`). */
+  label: ProjectLabel
+  /** The tone sources of every project of the machine, for the tone of this row's name. */
   family: readonly string[]
   onChanged: () => Promise<unknown>
 }) {
@@ -1903,8 +1931,9 @@ function Row(props: {
   const copyable = () => props.project.command
   const path = () =>
     props.project.current ? `${props.project.root} — this window` : props.project.root
+  const target = () => projectTarget(props.project)
   // The tone of this project: on the phone the name itself takes it, there being no tile to wash.
-  const tone = createMemo(() => toneStyle(props.project.name, props.family))
+  const tone = createMemo(() => toneStyle(props.label.toneSource, props.family))
   const state = () =>
     pending() === 'start' ? 'starting' : pending() === 'stop' ? 'stopping' : stateWord(props.project)
 
@@ -1915,7 +1944,7 @@ function Row(props: {
     setConfirm(undefined)
     setPending('start')
     try {
-      await api.action(StartAction, { name: props.project.name })
+      await api.action(StartAction, target())
       await props.onChanged()
     } catch (cause) {
       failed(cause)
@@ -1929,7 +1958,7 @@ function Row(props: {
     setPending('stop')
     try {
       const result = await api.action(StopAction, {
-        name: props.project.name,
+        ...target(),
         ...(confirmed ? { confirm: true } : {}),
       })
       if (result.stopped) {
@@ -1952,6 +1981,7 @@ function Row(props: {
       class="group/project mx-2 flex min-w-0 flex-col gap-px rounded-md py-1 pr-2 pl-2.5"
       data-current={props.project.current ? '' : undefined}
       data-project={props.project.name}
+      data-project-home={props.project.home}
       style={tone()}
     >
       <div class="flex min-w-0 items-center gap-2" title={path()}>
@@ -1971,7 +2001,7 @@ function Row(props: {
               : 'text-[var(--tile-ink)] dark:text-[var(--tile-ink-dark)]',
           )}
         >
-          {props.project.name}
+          {props.label.display}
         </span>
         <span class="shrink-0 font-mono text-[10px] text-muted-foreground">{state()}</span>
       </div>
@@ -2015,7 +2045,7 @@ function Row(props: {
                 }
               >
                 <a
-                  aria-label={`Open ${props.project.name} at ${props.project.running?.url}`}
+                  aria-label={`Open ${props.label.display} at ${props.project.running?.url}`}
                   class="shrink-0 outline-none hover:text-foreground hover:underline focus-visible:ring-1 focus-visible:ring-ring"
                   href={props.project.running?.url}
                   title={`Open ${props.project.running?.url} in this tab`}
@@ -2036,7 +2066,7 @@ function Row(props: {
                 button would replace the node on a change, and a keyboard user who just started a host
                 would lose the focus that did it. */}
             <RowButton
-              label={`${running() ? 'Stop' : 'Start'} ${props.project.name}`}
+              label={`${running() ? 'Stop' : 'Start'} ${props.label.display}`}
               onClick={() => void (running() ? stop() : start())}
               pending={pending() === (running() ? 'stop' : 'start')}
               title={
